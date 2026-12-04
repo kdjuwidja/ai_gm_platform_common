@@ -2,7 +2,7 @@
 # Imported as `shared`; distributed as ai-gm-shared, so it can never be
 # mistaken for an unrelated package of the same name on an index.
 name = "ai-gm-shared"
-version = "1.1.0"
+version = "1.2.0"
 description = "The ai_gm platform's Python package: token checks, the service token, errors, roles, leases, the access-log filter, the platform contract"
 readme = "README.md"
 requires-python = ">=3.13"
