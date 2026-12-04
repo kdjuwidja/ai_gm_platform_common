@@ -1,0 +1,581 @@
+# The platform contract (platform ADR 008): every /internal/ call between the
+# platform and a product, in both directions. Released with this package, so
+# the platform release a service targets is the ai-gm-shared tag it pins.
+# shared/contract/document.py reads it; the behaviour no schema can say is in
+# the workspace's docs/platform/infra/PLATFORM_CONTRACT.md.
+#
+# Each operation's tag says who serves it: `hub-service`, or a product's
+# `game-server` or `authoring-service`. No product is named here: hub-service
+# reaches a product's services by the addresses its products.json and their
+# heartbeats give.
+#
+# A change to the contract changes this file first, in its own release.
+openapi: 3.1.0
+info:
+  title: ai_gm platform contract
+  version: 1.1.0
+  description: >
+    The /internal/ routes hub-service serves to every product's services, and
+    the ones a product's game servers and authoring-service serve to
+    hub-service. The edge never routes /internal/; every call carries the
+    service token.
+
+tags:
+  - name: hub-service
+    description: Served by hub-service, called by a product's services.
+  - name: game-server
+    description: Served by each of a product's game servers, called by hub-service's Matchmaking.
+  - name: authoring-service
+    description: Served by a product's authoring-service, called by hub-service.
+
+security:
+  - serviceToken: []
+
+paths:
+  # ── served by hub-service ───────────────────────────────────────────────
+  /internal/game-servers/{name}/heartbeat:
+    post:
+      tags: [hub-service]
+      operationId: heartbeat
+      summary: A game server announces itself and stays alive.
+      parameters:
+        - $ref: "#/components/parameters/GameServerName"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [product, base_url, ws_url, load, capacity]
+              properties:
+                product: { type: string, description: "The product it runs, as products.json names it." }
+                base_url: { type: string, description: "Where hub-service reaches its /internal/ routes." }
+                ws_url: { type: string, description: "The public address players connect to." }
+                load: { type: integer, minimum: 0 }
+                capacity: { type: integer, minimum: 0 }
+                draining: { type: boolean, default: false }
+      responses:
+        "204": { description: Recorded. }
+        "401": { $ref: "#/components/responses/NoServiceToken" }
+
+  /internal/billing/charges:
+    post:
+      tags: [hub-service]
+      operationId: chargeBlock
+      summary: Charge the host for a block of play, at Start and at each extension.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [charge_id, sub, session_id, block_minutes]
+              properties:
+                charge_id: { type: string, description: "<session_id>:<block number> — a retry never charges twice." }
+                sub: { type: string, description: "Who pays: the host." }
+                session_id: { type: string }
+                block_minutes: { type: integer }
+      responses:
+        "200":
+          description: Charged now, or already charged under this charge_id.
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties: false
+                required: [balance, charged_now]
+                properties:
+                  balance: { type: integer }
+                  charged_now: { type: boolean }
+        "401": { $ref: "#/components/responses/NoServiceToken" }
+        "402": { $ref: "#/components/responses/Error" }
+        "404": { $ref: "#/components/responses/Error" }
+        "422": { $ref: "#/components/responses/Error" }
+
+  /internal/sessions/{session_id}/reports:
+    post:
+      tags: [hub-service]
+      operationId: report
+      summary: What happened to a session, from the game server running it, sent from its outbox.
+      parameters:
+        - $ref: "#/components/parameters/SessionId"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [report_id, kind]
+              properties:
+                report_id: { type: string, description: "Applied once, however often it is sent." }
+                kind:
+                  type: string
+                  enum: [started, paused, released, host_left, player_left, ended]
+                user_id:
+                  type: [string, "null"]
+                  description: "player_left: who left."
+      responses:
+        "200":
+          description: Applied now, or already applied under this report_id.
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties: false
+                required: [applied_now]
+                properties:
+                  applied_now: { type: boolean }
+        "401": { $ref: "#/components/responses/NoServiceToken" }
+        "404": { $ref: "#/components/responses/Error" }
+        "422": { $ref: "#/components/responses/Error" }
+
+  /internal/sessions/{session_id}/media:
+    get:
+      tags: [hub-service]
+      operationId: sessionMedia
+      summary: A session's images, music and credits, for its game server at first Start.
+      description: >
+        The pinned version's media as its product's authoring-service gave it
+        (versionMedia); the files are recorded on the session as the only ones
+        its players may have signed. A game server starts without them if this fails.
+      parameters:
+        - $ref: "#/components/parameters/SessionId"
+      responses:
+        "200":
+          description: The media.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/VersionMedia" }
+        "401": { $ref: "#/components/responses/NoServiceToken" }
+        "404": { $ref: "#/components/responses/Error" }
+        "503": { $ref: "#/components/responses/Error" }
+
+  /internal/matchmaking/pinned-versions:
+    get:
+      tags: [hub-service]
+      operationId: pinnedVersions
+      summary: The versions a product's unstarted sessions still need, asked before a purge.
+      parameters:
+        - name: product
+          in: query
+          required: true
+          schema: { type: string }
+      responses:
+        "200":
+          description: Every pinned version of the product's sessions not yet started.
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  type: object
+                  additionalProperties: false
+                  required: [campaign_id, version]
+                  properties:
+                    campaign_id: { type: string }
+                    version: { type: string }
+        "401": { $ref: "#/components/responses/NoServiceToken" }
+        "422": { $ref: "#/components/responses/Error" }
+
+  /internal/users/{sub}/touch:
+    post:
+      tags: [hub-service]
+      operationId: touchUser
+      summary: The caller's record, created on first sight — roles and profile.
+      parameters:
+        - name: sub
+          in: path
+          required: true
+          schema: { type: string }
+      responses:
+        "200":
+          description: The record.
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties: false
+                required: [roles, profile]
+                properties:
+                  roles:
+                    type: array
+                    items: { type: string }
+                  profile:
+                    type: object
+                    description: "display_name once the player has made a profile."
+        "401": { $ref: "#/components/responses/NoServiceToken" }
+
+  /internal/users/display-names:
+    post:
+      tags: [hub-service]
+      operationId: displayNames
+      summary: Players' display names, for crediting authors and naming players.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [subs]
+              properties:
+                subs:
+                  type: array
+                  items: { type: string }
+      responses:
+        "200":
+          description: sub → display name, null until they make a profile.
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties: { type: [string, "null"] }
+        "401": { $ref: "#/components/responses/NoServiceToken" }
+
+  # ── served by a product's game servers ──────────────────────────────────
+  /internal/sessions:
+    post:
+      tags: [game-server]
+      operationId: placeSession
+      summary: Matchmaking places a session on this game server.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [session_id, host_user_id, participants, characters, campaign, sitting]
+              properties:
+                session_id: { type: string }
+                host_user_id: { type: string }
+                participants:
+                  type: array
+                  description: In join order.
+                  items:
+                    type: object
+                    additionalProperties: false
+                    required: [user_id]
+                    properties:
+                      user_id: { type: string }
+                      display_name: { type: [string, "null"] }
+                characters:
+                  type: object
+                  description: user_id → the character as the product's authoring-service checked it.
+                  additionalProperties: { $ref: "#/components/schemas/Character" }
+                campaign:
+                  type: object
+                  additionalProperties: false
+                  required: [campaign_id, campaign_version, campaign_title]
+                  properties:
+                    campaign_id: { type: string }
+                    campaign_version: { type: string }
+                    campaign_title: { type: string }
+                    theme: { $ref: "#/components/schemas/NullableAssetFile" }
+                sitting:
+                  type: object
+                  additionalProperties: false
+                  required: [block_minutes, auto_extend]
+                  properties:
+                    block_minutes: { type: integer }
+                    auto_extend: { type: boolean }
+      responses:
+        "200":
+          description: Taken (again, if it was already here).
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties: false
+                required: [ws_url]
+                properties:
+                  ws_url: { type: string }
+        "401": { $ref: "#/components/responses/NoServiceToken" }
+        "422": { $ref: "#/components/responses/Error" }
+        "503":
+          $ref: "#/components/responses/Error"
+
+  /internal/sessions/{session_id}/participants:
+    post:
+      tags: [game-server]
+      operationId: seatParticipant
+      summary: A player who joined the open table by invite code, before Start.
+      parameters:
+        - $ref: "#/components/parameters/SessionId"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [user_id, character]
+              properties:
+                user_id: { type: string }
+                display_name: { type: [string, "null"] }
+                character: { $ref: "#/components/schemas/Character" }
+      responses:
+        "204": { description: Seated. }
+        "401": { $ref: "#/components/responses/NoServiceToken" }
+        "404": { $ref: "#/components/responses/Error" }
+        "409": { $ref: "#/components/responses/Error" }
+        "422": { $ref: "#/components/responses/Error" }
+        "503": { $ref: "#/components/responses/Error" }
+
+  /internal/sessions/{session_id}/close:
+    post:
+      tags: [game-server]
+      operationId: closeSession
+      summary: The host ended the session; it closes between turns.
+      parameters:
+        - $ref: "#/components/parameters/SessionId"
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+      responses:
+        "202": { description: Queued. }
+        "401": { $ref: "#/components/responses/NoServiceToken" }
+
+  # ── served by a product's authoring-service ─────────────────────────────
+  /internal/campaigns/{campaign_id}/versions/{label}/playable:
+    post:
+      tags: [authoring-service]
+      operationId: playableVersion
+      summary: Whether a player may play a version, at session creation.
+      parameters:
+        - $ref: "#/components/parameters/CampaignId"
+        - $ref: "#/components/parameters/VersionLabel"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [sub]
+              properties:
+                sub: { type: string }
+                is_admin: { type: boolean, default: false }
+      responses:
+        "200":
+          description: The version the session is pinned to.
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties: false
+                required: [campaign_id, version, title]
+                properties:
+                  campaign_id: { type: string }
+                  version: { type: string }
+                  title: { type: string }
+                  theme: { $ref: "#/components/schemas/NullableAssetFile" }
+        "401": { $ref: "#/components/responses/NoServiceToken" }
+        "404":
+          description: Unknown and not allowed alike.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Error" }
+
+  /internal/campaigns/{campaign_id}/versions/{label}/media:
+    get:
+      tags: [authoring-service]
+      operationId: versionMedia
+      summary: A version's images, music and credits, for a session's game server.
+      parameters:
+        - $ref: "#/components/parameters/CampaignId"
+        - $ref: "#/components/parameters/VersionLabel"
+      responses:
+        "200":
+          description: The media.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/VersionMedia" }
+        "401": { $ref: "#/components/responses/NoServiceToken" }
+        "404": { $ref: "#/components/responses/Error" }
+
+  /internal/assets/sign:
+    post:
+      tags: [authoring-service]
+      operationId: signAssets
+      summary: Signed URLs for the files hub-service lets a player have.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [files]
+              properties:
+                files:
+                  type: array
+                  items: { $ref: "#/components/schemas/AssetFile" }
+      responses:
+        "200":
+          description: None without the signing secret.
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties: false
+                required: [urls, renew_at]
+                properties:
+                  urls:
+                    type: object
+                    description: '"<asset_id>/<sha256>" → URL.'
+                    additionalProperties: { type: string }
+                  renew_at:
+                    type: [integer, "null"]
+                    description: When to ask again, epoch seconds.
+        "401": { $ref: "#/components/responses/NoServiceToken" }
+        "422": { $ref: "#/components/responses/Error" }
+
+  /internal/characters/check:
+    post:
+      tags: [authoring-service]
+      operationId: checkCharacter
+      summary: A player's character, checked against the product's rules and the session's other characters.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [character]
+              properties:
+                character: { $ref: "#/components/schemas/Character" }
+                others:
+                  type: array
+                  description: The characters already in the session, as this route gave them back.
+                  items: { $ref: "#/components/schemas/Character" }
+      responses:
+        "200":
+          description: The character as hub-service is to keep it.
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties: false
+                required: [character]
+                properties:
+                  character: { $ref: "#/components/schemas/Character" }
+        "401": { $ref: "#/components/responses/NoServiceToken" }
+        "409":
+          description: Its name is already at the table.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Error" }
+        "422":
+          description: A rule broken.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Error" }
+
+components:
+  securitySchemes:
+    serviceToken:
+      type: apiKey
+      in: header
+      name: X-Service-Token
+
+  parameters:
+    GameServerName:
+      name: name
+      in: path
+      required: true
+      description: The game server's name, unique on the platform (a product's carry its id).
+      schema: { type: string }
+    SessionId:
+      name: session_id
+      in: path
+      required: true
+      schema: { type: string }
+    CampaignId:
+      name: campaign_id
+      in: path
+      required: true
+      schema: { type: string }
+    VersionLabel:
+      name: label
+      in: path
+      required: true
+      schema: { type: string }
+
+  responses:
+    NoServiceToken:
+      description: The service token is missing or wrong.
+      content:
+        application/json:
+          schema: { $ref: "#/components/schemas/Error" }
+    Error:
+      description: Refused; `detail` says why.
+      content:
+        application/json:
+          schema: { $ref: "#/components/schemas/Error" }
+
+  schemas:
+    Error:
+      type: object
+      required: [detail]
+      properties:
+        detail:
+          description: >
+            A sentence, or for 422 the rules broken ({errors: [...]}) or the
+            request's validation errors.
+
+    Character:
+      type: object
+      description: The product's own; hub-service keeps it as given and reads nothing in it.
+
+    AssetFile:
+      type: object
+      additionalProperties: false
+      required: [asset_id, sha256]
+      properties:
+        asset_id: { type: string }
+        sha256: { type: string }
+
+    NullableAssetFile:
+      oneOf:
+        - { $ref: "#/components/schemas/AssetFile" }
+        - { type: "null" }
+
+    MediaEntry:
+      type: object
+      additionalProperties: false
+      required: [ref, asset_id, sha256]
+      properties:
+        ref: { type: string, description: '"<kind>:<id>" for art, "theme:campaign" or "zone:<path>" for music.' }
+        asset_id: { type: string }
+        sha256: { type: string }
+        license: { description: "The asset's license, as the asset library gives it." }
+
+    VersionMedia:
+      type: object
+      additionalProperties: false
+      required: [art, music, campaign]
+      properties:
+        art:
+          type: array
+          items: { $ref: "#/components/schemas/MediaEntry" }
+        music:
+          type: array
+          items: { $ref: "#/components/schemas/MediaEntry" }
+        campaign:
+          type: object
+          additionalProperties: false
+          required: [title, version, description]
+          properties:
+            title: { type: string }
+            version: { type: string }
+            description: { type: string }
+            author: { type: [string, "null"] }

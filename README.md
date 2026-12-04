@@ -18,6 +18,7 @@ so that `ai_gm_platform`'s tags stay its own deployment releases.
 | `internal_client.py` | The calling end: an HTTP client that sends the service token |
 | `lease_store.py`, `leased_job.py` | Short exclusive leases in MongoDB, and a job that runs only in the process holding its lease |
 | `access_log.py` | The uvicorn access-log filter that leaves out the repeated successful requests |
+| `contract/` | The platform contract ([platform ADR 008](https://github.com/kdjuwidja/ai_gm_workspace/blob/main/docs/platform/adr/008-platform-contract.md)): `platform-internal.openapi.yaml`, every `/internal/` call between the platform and a product in both directions; `ContractDocument`, which checks one call against it; `ContractTransport`, a test's fake checked against it on every call. Tests only, with the `contract` extra |
 
 ## What belongs here
 - Code that at least two services use and that knows nothing about any one product.
@@ -48,6 +49,26 @@ repository. The paths below are from that sibling repository's root; a service i
   it merges;
 - a branch may pin a branch or commit of this repository (`branch = "…"` or `rev = "…"` instead of
   `tag`) to try it in the stack, and returns to a tag before it merges.
+
+## The platform contract in a service's tests
+The tag a service pins is the contract it's held to. Its tests install the extra:
+
+```toml
+[dependency-groups]
+dev = ["ai-gm-shared[contract]"]
+```
+
+- **Its calls to the other side:** give its fake (a fake hub-service, game server or authoring-service)
+  to `ContractTransport` instead of `httpx2.MockTransport`, and assert `transport.violations == []` at the
+  end of each test. A caller that swallows a failed call can't hide a violation that way.
+- **The routes it serves the other side:** call each with `TestClient` and pass the request and answer
+  to `ContractDocument.load().check_exchange(response.request, response)`.
+  `ContractDocument.load().operations("game-server")` (or `"hub-service"`, `"authoring-service"`) lists
+  the routes it must serve.
+
+What no schema can say (the heartbeat's cadence, idempotent charges, the outbox, close codes, the
+purge) is in the workspace's `docs/platform/infra/PLATFORM_CONTRACT.md`. A change to the contract
+changes `platform-internal.openapi.yaml` first, in its own release.
 
 ## Releasing
 1. Merge the change to `main` with its tests passing, and bump `version` in `pyproject.toml` (semantic
