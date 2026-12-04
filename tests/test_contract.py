@@ -10,9 +10,11 @@ import pytest
 import yaml
 from openapi_spec_validator import validate
 
-from shared.contract import ContractDocument, ContractTransport, ContractViolation
+from fastapi import Depends, FastAPI, Response
+
+from shared.contract import ContractClient, ContractDocument, ContractTransport, ContractViolation
 from shared.contract.document import DOCUMENT
-from shared.internal_auth import SERVICE_TOKEN_HEADER
+from shared.internal_auth import SERVICE_TOKEN_HEADER, internal_caller
 from shared.internal_client import InternalClient
 
 TOKEN = {SERVICE_TOKEN_HEADER: "t", "Content-Type": "application/json"}
@@ -62,7 +64,7 @@ def contract() -> ContractDocument:
 
 def test_the_document_is_valid_openapi_and_versioned_with_the_package(contract):
     validate(yaml.safe_load(DOCUMENT.read_text(encoding="utf-8")))
-    assert contract.version == "1.1.0"
+    assert contract.version == "1.2.0"
 
 
 def test_every_route_is_served_by_one_side(contract):
@@ -165,3 +167,42 @@ def test_the_transport_takes_an_async_fake_too():
     client = InternalClient("t", transport=transport)
     answer = asyncio.run(client.post("http://g/internal/sessions", ALLOWED[7][2]))
     assert answer.json() == {"ws_url": "ws://p/ws/game-1/"} and transport.violations == []
+
+
+# ── the client ───────────────────────────────────────────────────────────
+
+def game_server(answer: dict) -> FastAPI:
+    """A game server whose placement answers `answer`."""
+    app = FastAPI()
+    app.state.shared = type("Shared", (), {"internal_token": "t"})()
+
+    @app.post("/internal/sessions", dependencies=[Depends(internal_caller)])
+    def place(body: dict) -> dict:
+        return answer
+
+    @app.get("/health")
+    def health() -> Response:
+        return Response(status_code=204)
+
+    return app
+
+
+def test_the_client_checks_the_answers_on_the_routes_its_service_serves():
+    placed = ALLOWED[7][2]
+    with ContractClient(game_server({"ws_url": "ws://p/ws/game-1/"}), "game-server") as client:
+        assert client.post("/internal/sessions", headers=TOKEN, json=placed).status_code == 200
+        assert client.get("/health").status_code == 204                 # not the contract's
+    with ContractClient(game_server({"url": "ws://p/ws/game-1/"}), "game-server") as client:
+        with pytest.raises(ContractViolation, match="'ws_url' is a required property"):
+            client.post("/internal/sessions", headers=TOKEN, json=placed)
+
+
+def test_the_client_leaves_a_request_the_contract_refuses_unchecked():
+    with ContractClient(game_server({"url": "wrong"}), "game-server") as client:
+        assert client.post("/internal/sessions", json=ALLOWED[7][2]).status_code == 401      # no token
+        assert client.post("/internal/sessions", headers=TOKEN, json={}).status_code == 200  # a body it refuses
+
+
+def test_the_client_checks_only_its_own_sides_routes():
+    with ContractClient(game_server({"url": "wrong"}), "hub-service") as client:
+        assert client.post("/internal/sessions", headers=TOKEN, json=ALLOWED[7][2]).json() == {"url": "wrong"}

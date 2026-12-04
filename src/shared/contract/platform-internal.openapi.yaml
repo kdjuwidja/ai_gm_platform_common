@@ -13,7 +13,7 @@
 openapi: 3.1.0
 info:
   title: ai_gm platform contract
-  version: 1.1.0
+  version: 1.2.0
   description: >
     The /internal/ routes hub-service serves to every product's services, and
     the ones a product's game servers and authoring-service serve to
@@ -58,6 +58,11 @@ paths:
       responses:
         "204": { description: Recorded. }
         "401": { $ref: "#/components/responses/NoServiceToken" }
+        "422":
+          description: A product products.json doesn't list.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Error" }
 
   /internal/billing/charges:
     post:
